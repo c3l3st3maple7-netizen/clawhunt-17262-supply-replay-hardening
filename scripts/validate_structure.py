@@ -14,10 +14,11 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 TASK_ID = "17262"
 MODULE_REL = "app/supply_security.py"
+MODULES = ("app/supply_security.py", "app/store.py", "app/gateway.py")
 REQUIRED_FILES = (
     "task.yaml", "instruction.md", "milestones.json", "README.md", "pyproject.toml",
-    "starter/app/__init__.py", f"starter/{MODULE_REL}",
-    "solution/solve.sh", f"solution/{MODULE_REL}",
+    "starter/app/__init__.py", "starter/app/supply_security.py", "starter/app/store.py", "starter/app/gateway.py",
+    "solution/solve.sh", "solution/app/supply_security.py", "solution/app/store.py", "solution/app/gateway.py",
     "tests/test_outputs.py", "scripts/run.sh", "scripts/validate_structure.py",
     "scripts/mutation_check.py", "scripts/run_milestones.py",
     "environment/README.md", "environment/requirements-dev.txt", "environment/check_env.py",
@@ -171,16 +172,19 @@ def main() -> int:
         if row.get("status") != "killed":
             errors.append(f"mutant not killed: {row.get('label')} ({row.get('status')})")
 
-    sol_text = (ROOT / "solution" / MODULE_REL).read_text(encoding="utf-8")
-    if _imports(ROOT / "solution" / MODULE_REL) & FORBIDDEN_IMPORTS:
-        errors.append("solution module imports a network module")
-    if "tests" in sol_text or "HARBOR_WORKDIR" in sol_text:
-        errors.append("solution module references tests/HARBOR_WORKDIR")
-    stub_text = (ROOT / "starter" / MODULE_REL).read_text(encoding="utf-8")
-    if "NotImplementedError" not in stub_text:
-        errors.append("starter stub does not raise NotImplementedError")
-    if len(stub_text) > 600:
-        errors.append("starter stub looks like a real implementation")
+    for rel in MODULES:
+        sol_path = ROOT / "solution" / rel
+        sol_text = sol_path.read_text(encoding="utf-8")
+        if _imports(sol_path) & FORBIDDEN_IMPORTS:
+            errors.append(f"solution module imports a network module: {rel}")
+        if "tests" in sol_text or "HARBOR_WORKDIR" in sol_text:
+            errors.append(f"solution module references tests/HARBOR_WORKDIR: {rel}")
+        stub_path = ROOT / "starter" / rel
+        stub_text = stub_path.read_text(encoding="utf-8")
+        if "NotImplementedError" not in stub_text:
+            errors.append(f"starter stub does not raise NotImplementedError: {rel}")
+        if len(stub_text) > 600:
+            errors.append(f"starter stub looks like a real implementation: {rel}")
 
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     if "scripts/run.sh" not in ci or "3.12" not in ci:

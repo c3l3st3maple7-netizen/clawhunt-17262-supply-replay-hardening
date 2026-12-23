@@ -1,8 +1,8 @@
-# 运行环境 · #17262 供应链协同接口防重放加固
+# 运行环境 · #17262 供应链协同接口防重放加固与回调网关
 
-- **运行时**：Python 3.12.x（开发/判分实测 Python 3.12.16），仅标准库（`hashlib`、`hmac`、`posixpath`、`re`、`dataclasses` 等），无数据库、无第三方 SDK。
+- **运行时**：Python 3.12.x（开发/判分实测 Python 3.12.16），仅标准库 + `sqlite3`（SQLite 单文件数据库）；无第三方 SDK。
 - **网络**：无网络访问（no network access；判分测试禁用了 socket 连接）。不需要任何账号、密钥、外网或付费服务，无需 GPU 或容器权限。
-- **操作系统**：Linux / macOS（任意有 Python 3.12 的系统）。时间戳统一为 Unix 秒（float），时区无关。
+- **操作系统**：Linux / macOS（任意有 Python 3.12 + sqlite3 的系统）。时间戳统一为 Unix 秒（float），时区无关。
 
 ## 开发/判分依赖（仅这些包）
 

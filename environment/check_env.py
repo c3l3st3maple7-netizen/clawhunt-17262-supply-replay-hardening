@@ -10,7 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = (
     "task.yaml", "instruction.md", "milestones.json",
-    "starter/app/supply_security.py", "solution/solve.sh", "solution/app/supply_security.py",
+    "starter/app/supply_security.py", "starter/app/store.py", "starter/app/gateway.py",
+    "solution/solve.sh", "solution/app/supply_security.py", "solution/app/store.py", "solution/app/gateway.py",
     "tests/test_outputs.py", "scripts/run.sh", "scripts/mutation_check.py",
     "docs/SOURCES.md", "docs/audit_record.json", "docs/mutation_report.json",
 )

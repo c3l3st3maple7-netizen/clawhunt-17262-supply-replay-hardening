@@ -1,7 +1,7 @@
 {
   "task_id": "17262",
-  "title": "供应链协同接口防重放加固：HMAC 签名、nonce 时间窗、租户隔离与附件隔离区",
-  "estimate_hours": 18,
+  "title": "供应链协同接口防重放加固与回调网关：HMAC 签名、nonce 时间窗、租户隔离、附件隔离区与持久审计",
+  "estimate_hours": 24,
   "milestones": [
     {
       "id": "M1",
@@ -21,7 +21,7 @@
     },
     {
       "id": "M3",
-      "name": "时间窗与 nonce 防重放",
+      "name": "时间窗与 nonce 防重放（内存）",
       "depends_on": ["M2"],
       "checkpoint": "时间窗边界 300s 通过/300.001s 抛 TimestampError、nonce 复用抛 ReplayError、过期严格清理后可复用",
       "check": "python3 -m pytest tests/test_outputs.py -k 'timestamp or nonce or replay' -q",
@@ -45,9 +45,25 @@
     },
     {
       "id": "M6",
-      "name": "判分测试、变异、审计与文档",
+      "name": "SQLite 持久化：耐久 nonce 账本与哈希链审计",
       "depends_on": ["M4", "M5"],
-      "checkpoint": "空提交失败、参考解通过、6/6 变异被杀、ruff/mypy 0、遥测与审计记录齐全",
+      "checkpoint": "重开数据库仍判重、过期边界严格清理、跨供应商隔离、8 线程并发唯一成功、附件落库与 verdict 过滤、审计链可定位篡改",
+      "check": "python3 -m pytest tests/test_outputs.py -k 'store' -q",
+      "est_minutes": 180
+    },
+    {
+      "id": "M7",
+      "name": "回调网关：处理管线、拒绝审计与并发",
+      "depends_on": ["M6"],
+      "checkpoint": "handle_callback 按序校验且签名/时间窗失败不消耗 nonce、租户/类别/订单拒绝写 CALLBACK_DENIED、成功后 CALLBACK_ACCEPTED、上传走隔离区并审计、重启持久、并发唯一接受",
+      "check": "python3 -m pytest tests/test_outputs.py -k 'gateway' -q",
+      "est_minutes": 180
+    },
+    {
+      "id": "M8",
+      "name": "判分测试、变异、审计与文档",
+      "depends_on": ["M7"],
+      "checkpoint": "空提交失败、参考解通过、12/12 变异被杀、ruff/mypy 0、遥测与审计记录齐全",
       "check": "sh scripts/run.sh",
       "est_minutes": 150
     }
@@ -58,7 +74,9 @@
     {"from": "M2", "to": "M4"},
     {"from": "M3", "to": "M5"},
     {"from": "M4", "to": "M6"},
-    {"from": "M5", "to": "M6"}
+    {"from": "M5", "to": "M6"},
+    {"from": "M6", "to": "M7"},
+    {"from": "M7", "to": "M8"}
   ],
   "telemetry": {
     "fields": [

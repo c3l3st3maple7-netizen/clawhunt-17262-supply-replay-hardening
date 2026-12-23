@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import importlib
 import json
 import os
 import socket
+import sqlite3
 import sys
+import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +25,8 @@ if str(WORKDIR) not in sys.path:
     sys.path.insert(0, str(WORKDIR))
 
 sec: Any = importlib.import_module("app.supply_security")
+store_mod: Any = importlib.import_module("app.store")
+gw_mod: Any = importlib.import_module("app.gateway")
 
 SECRET = "test-shared-secret"
 BODY = b'{"order_id":"PO-1","qty":10}'
@@ -28,7 +34,9 @@ BODY = b'{"order_id":"PO-1","qty":10}'
 REQUIRED_FILES = (
     "task.yaml", "instruction.md", "milestones.json", "README.md", "pyproject.toml",
     "starter/app/__init__.py", "starter/app/supply_security.py",
+    "starter/app/store.py", "starter/app/gateway.py",
     "solution/solve.sh", "solution/app/supply_security.py",
+    "solution/app/store.py", "solution/app/gateway.py",
     "tests/test_outputs.py", "scripts/run.sh", "scripts/validate_structure.py",
     "scripts/mutation_check.py", "scripts/run_milestones.py",
     "environment/README.md", "environment/requirements-dev.txt", "environment/check_env.py",
@@ -43,7 +51,11 @@ PUBLIC_SYMBOLS = ("canonical_path", "sign_request", "verify_request", "NonceStor
                   "scan_attachment", "AttachmentVerdict", "SignatureError", "TimestampError",
                   "ReplayError", "TenantViolation", "CategoryNotAllowed", "PATH_TRAVERSAL",
                   "EXECUTABLE", "UNSUPPORTED_EXTENSION", "TOO_LARGE", "MAGIC_MISMATCH",
-                  "MAX_ATTACHMENT_BYTES", "DEFAULT_WINDOW_SEC")
+                  "MAX_ATTACHMENT_BYTES", "DEFAULT_WINDOW_SEC", "SupplyStore", "CallbackGateway",
+                  "UnknownSupplier", "OrderNotFound", "consume_nonce", "verify_audit_chain",
+                  "add_audit_event", "quarantine_list", "upload_attachment", "handle_callback",
+                  "nonce_ledger", "audit_events", "CALLBACK_ACCEPTED", "CALLBACK_DENIED",
+                  "ATTACHMENT_ACCEPTED", "ATTACHMENT_QUARANTINED")
 GATE_RUN = os.environ.get("HARBOR_GATE_RUN") == "1"
 
 
@@ -174,7 +186,7 @@ def test_instruction_documents_public_api() -> None:
     text = (TASK_ROOT / "instruction.md").read_text(encoding="utf-8")
     for sym in PUBLIC_SYMBOLS:
         assert sym in text, sym
-    for phrase in ("Python 3.12", "HARBOR_WORKDIR", "HMAC-SHA256", "256"):
+    for phrase in ("Python 3.12", "HARBOR_WORKDIR", "HMAC-SHA256", "SQLite"):
         assert phrase in text, phrase
 
 
@@ -190,15 +202,20 @@ def test_environment_manifest() -> None:
 
 
 def test_no_network_dependencies() -> None:
-    mod = WORKDIR / "app" / "supply_security.py"
-    imports = _imports(mod)
-    assert not imports & {"socket", "urllib", "http", "requests", "httpx", "ftplib", "smtplib"}
-    assert "tests" not in mod.read_text(encoding="utf-8")
+    modules = [p for p in (WORKDIR / "app").glob("*.py") if p.name != "__init__.py"]
+    assert len(modules) >= 3
+    for mod in modules:
+        imports = _imports(mod)
+        assert not imports & {"socket", "urllib", "http", "requests", "httpx", "ftplib", "smtplib"}, mod.name
+        assert "tests" not in mod.read_text(encoding="utf-8"), mod.name
+        assert "HARBOR_WORKDIR" not in mod.read_text(encoding="utf-8"), mod.name
 
 
 def test_starter_is_stub() -> None:
+    for name in ("supply_security.py", "store.py", "gateway.py"):
+        stub = (TASK_ROOT / "starter" / "app" / name).read_text(encoding="utf-8")
+        assert "NotImplementedError" in stub and len(stub) < 300, name
     stub = (TASK_ROOT / "starter" / "app" / "supply_security.py").read_text(encoding="utf-8")
-    assert "NotImplementedError" in stub
     for sym in ("def sign_request", "def verify_request", "def scan_attachment", "class NonceStore"):
         assert sym not in stub
 
@@ -442,3 +459,321 @@ def test_attachment_invalid_filenames() -> None:
         sec.scan_attachment("", b"x")
     with pytest.raises(ValueError):
         sec.scan_attachment("bad\x00name.png", b"x")
+
+
+# -- durable store (SQLite) --------------------------------------------------
+@pytest.fixture()
+def db_path() -> Any:
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    yield path
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+
+
+@pytest.fixture()
+def store(db_path: str) -> Any:
+    s = store_mod.SupplyStore(db_path)
+    s.register_supplier("sup-a", "Supplier A", SECRET, ["packaging", "electronics"])
+    s.register_supplier("sup-b", "Supplier B", "secret-b", ["electronics"])
+    s.upsert_order("PO-1", "sup-a", "electronics")
+    s.upsert_order("PO-2", "sup-b", "electronics")
+    s.upsert_order("PO-3", "sup-a", "logistics")
+    yield s
+    s.close()
+
+
+@pytest.fixture()
+def gateway(store: Any) -> Any:
+    return gw_mod.CallbackGateway(store)
+
+
+def _cb_body(order_id: str = "PO-1") -> bytes:
+    return json.dumps({"order_id": order_id, "qty": 10}).encode("utf-8")
+
+
+def _gateway_call(gateway: Any, supplier_id: str = "sup-a", secret: str = SECRET,
+                  order_id: str = "PO-1", ts: float = 1000.0, nonce: str = "cb-1",
+                  now: float = 1000.0, path: str = "/api/v1/callbacks/PO-1", method: str = "POST",
+                  body: Any = None) -> dict[str, Any]:
+    raw = _cb_body(order_id) if body is None else body
+    raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else raw
+    sig = sec.sign_request(secret, method, path, raw_bytes, ts, nonce)
+    return gateway.handle_callback(supplier_id, method, path, raw, ts, nonce, sig, now)
+
+
+def test_store_supplier_and_order_roundtrip(store: Any) -> None:
+    sup = store.get_supplier("sup-a")
+    assert sup == {"supplier_id": "sup-a", "name": "Supplier A", "secret": SECRET,
+                   "allowed_categories": ["electronics", "packaging"]}
+    assert store.get_supplier("nope") is None
+    assert store.get_order("PO-1") == {"order_id": "PO-1", "owner_supplier_id": "sup-a",
+                                       "category": "electronics", "status": "open"}
+    store.upsert_order("PO-1", "sup-a", "electronics", "closed")
+    assert store.get_order("PO-1")["status"] == "closed"
+    assert store.get_order("missing") is None
+
+
+def test_store_consume_nonce_and_replay(store: Any) -> None:
+    store.consume_nonce("sup-a", "n-1", 1000, 1000)
+    assert store.nonce_count() == 1
+    with pytest.raises(sec.ReplayError):
+        store.consume_nonce("sup-a", "n-1", 1000, 1100)
+    assert store.nonce_count("sup-a") == 1
+
+
+def test_store_consume_nonce_scoped_per_supplier(store: Any) -> None:
+    store.consume_nonce("sup-a", "shared-nonce", 1000, 1000)
+    store.consume_nonce("sup-b", "shared-nonce", 1000, 1000)
+    assert store.nonce_count() == 2
+    assert store.nonce_count("sup-a") == 1 and store.nonce_count("sup-b") == 1
+
+
+def test_store_consume_nonce_prune_strict_boundary(store: Any) -> None:
+    store.consume_nonce("sup-a", "n-1", 1000, 1000, window_sec=300)  # expires_at == 1300
+    with pytest.raises(sec.ReplayError):
+        store.consume_nonce("sup-a", "n-1", 1000, 1300)  # 1300 < 1300 is False -> kept
+    store.consume_nonce("sup-a", "n-1", 1301, 1301)  # 1300 < 1301 -> pruned, re-accepted
+    assert store.nonce_count("sup-a") == 1
+
+
+def test_store_nonce_durable_across_reconnect(db_path: str) -> None:
+    first = store_mod.SupplyStore(db_path)
+    first.register_supplier("sup-a", "Supplier A", SECRET, ["electronics"])
+    first.consume_nonce("sup-a", "n-durable", 1000, 1000)
+    first.close()
+    second = store_mod.SupplyStore(db_path)
+    try:
+        with pytest.raises(sec.ReplayError):
+            second.consume_nonce("sup-a", "n-durable", 1000, 1050)
+        assert second.nonce_count("sup-a") == 1
+    finally:
+        second.close()
+
+
+def test_store_consume_nonce_thread_safe(store: Any) -> None:
+    barrier = threading.Barrier(8)
+    results: list[str] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        barrier.wait()
+        try:
+            store.consume_nonce("sup-a", "race-nonce", 1000, 1000)
+            outcome = "ok"
+        except sec.ReplayError:
+            outcome = "replay"
+        with lock:
+            results.append(outcome)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count("ok") == 1 and results.count("replay") == 7
+    assert store.nonce_count("sup-a") == 1
+
+
+def test_store_attachment_record_and_list(store: Any) -> None:
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+    a1 = store.add_attachment("sup-a", "PO-1", "logo.png", "accepted", None,
+                              hashlib.sha256(png).hexdigest(), len(png), 10.0)
+    a2 = store.add_attachment("sup-a", "PO-1", "setup.exe", "quarantined", "EXECUTABLE",
+                              hashlib.sha256(b"MZ").hexdigest(), 2, 11.0)
+    store.add_attachment("sup-b", "PO-2", "x.png", "accepted", None, "0" * 64, 1, 12.0)
+    assert isinstance(a1, int) and a2 > a1
+    rows = store.list_attachments("PO-1")
+    assert [r["filename"] for r in rows] == ["logo.png", "setup.exe"]
+    assert set(rows[0]) == {"id", "supplier_id", "order_id", "filename", "verdict", "code",
+                            "sha256", "size", "created_at"}
+    quarantined = store.list_attachments("PO-1", verdict="quarantined")
+    assert [r["code"] for r in quarantined] == ["EXECUTABLE"]
+    assert store.list_attachments("PO-2")[0]["supplier_id"] == "sup-b"
+
+
+def test_store_audit_chain_and_tamper(store: Any, db_path: str) -> None:
+    assert store.verify_audit_chain() == {"ok": True, "rows": 0, "broken_at": None}
+    store.add_audit_event("sup-a", "CALLBACK_ACCEPTED", "PO-1", "POST /api/v1/callbacks/po-1", 1.0)
+    store.add_audit_event("sup-a", "ATTACHMENT_ACCEPTED", "PO-1", "logo.png", 2.0)
+    store.add_audit_event("sup-b", "CALLBACK_DENIED", "PO-1", "TenantViolation", 3.0)
+    assert store.verify_audit_chain() == {"ok": True, "rows": 3, "broken_at": None}
+    events = store.list_audit_events()
+    assert events[0]["prev_hash"] == "0" * 64
+    assert events[1]["prev_hash"] == events[0]["entry_hash"]
+    assert events[2]["prev_hash"] == events[1]["entry_hash"]
+    raw = sqlite3.connect(db_path)
+    try:
+        raw.execute("UPDATE audit_events SET detail = 'forged' WHERE id = 2")
+        raw.commit()
+    finally:
+        raw.close()
+    assert store.verify_audit_chain() == {"ok": False, "rows": 2, "broken_at": 2}
+
+
+# -- callback gateway ---------------------------------------------------------
+def test_gateway_callback_accept(gateway: Any, store: Any) -> None:
+    receipt = _gateway_call(gateway)
+    assert receipt == {"order_id": "PO-1", "supplier_id": "sup-a", "status": "accepted",
+                       "path": "/api/v1/callbacks/po-1", "nonce": "cb-1"}
+    assert store.nonce_count("sup-a") == 1
+    events = store.list_audit_events()
+    assert [(e["actor"], e["event"], e["subject"], e["detail"]) for e in events] == [
+        ("sup-a", "CALLBACK_ACCEPTED", "PO-1", "POST /api/v1/callbacks/po-1")]
+    assert gateway.audit_summary() == {"ok": True, "rows": 1, "broken_at": None}
+
+
+def test_gateway_callback_accepts_str_body(gateway: Any) -> None:
+    receipt = _gateway_call(gateway, body=_cb_body("PO-1").decode("utf-8"))
+    assert receipt["status"] == "accepted"
+
+
+def test_gateway_callback_rejections_do_not_consume_nonce(gateway: Any, store: Any) -> None:
+    raw = _cb_body()
+    bad_sig = "0" * 64
+    with pytest.raises(sec.SignatureError):
+        gateway.handle_callback("sup-a", "POST", "/api/v1/callbacks/PO-1", raw, 1000, "cb-1", bad_sig, 1000)
+    assert store.nonce_count() == 0
+    with pytest.raises(sec.TimestampError):
+        _gateway_call(gateway, ts=1000, nonce="cb-2", now=1400)
+    assert store.nonce_count() == 0
+    assert _gateway_call(gateway, ts=1000, nonce="cb-1", now=1000)["status"] == "accepted"
+    assert store.nonce_count() == 1
+
+
+def test_gateway_callback_replay(gateway: Any, store: Any) -> None:
+    _gateway_call(gateway, nonce="cb-1")
+    with pytest.raises(sec.ReplayError):
+        _gateway_call(gateway, nonce="cb-1", now=1100)
+    assert store.nonce_count() == 1
+    assert gateway.audit_summary()["rows"] == 1
+
+
+def test_gateway_callback_unknown_supplier(gateway: Any, store: Any) -> None:
+    with pytest.raises(gw_mod.UnknownSupplier):
+        _gateway_call(gateway, supplier_id="ghost")
+    assert store.nonce_count() == 0
+
+
+def test_gateway_callback_denied_audit_for_order_tenant_category(gateway: Any, store: Any) -> None:
+    with pytest.raises(gw_mod.OrderNotFound):
+        _gateway_call(gateway, order_id="PO-404", nonce="n-404")
+    with pytest.raises(sec.TenantViolation):
+        _gateway_call(gateway, supplier_id="sup-b", secret="secret-b", order_id="PO-1", nonce="n-tenant")
+    with pytest.raises(sec.CategoryNotAllowed):
+        _gateway_call(gateway, order_id="PO-3", nonce="n-cat")
+    events = store.list_audit_events()
+    assert [(e["event"], e["detail"]) for e in events] == [
+        ("CALLBACK_DENIED", "OrderNotFound"),
+        ("CALLBACK_DENIED", "TenantViolation"),
+        ("CALLBACK_DENIED", "CategoryNotAllowed"),
+    ]
+    assert gateway.audit_summary() == {"ok": True, "rows": 3, "broken_at": None}
+
+
+def test_gateway_callback_body_parsing(gateway: Any, store: Any) -> None:
+    raw = b"not-json"
+    sig = sec.sign_request(SECRET, "POST", "/api/v1/callbacks/PO-1", raw, 1000, "n-bad")
+    with pytest.raises(ValueError):
+        gateway.handle_callback("sup-a", "POST", "/api/v1/callbacks/PO-1", raw, 1000, "n-bad", sig, 1000)
+    assert store.nonce_count() == 1  # nonce is consumed before body parsing
+    raw2 = b'{"qty": 1}'
+    sig2 = sec.sign_request(SECRET, "POST", "/api/v1/callbacks/PO-1", raw2, 1000, "n-bad2")
+    with pytest.raises(ValueError):
+        gateway.handle_callback("sup-a", "POST", "/api/v1/callbacks/PO-1", raw2, 1000, "n-bad2", sig2, 1000)
+    assert store.nonce_count() == 2
+
+
+def test_gateway_upload_attachment_accepted_and_quarantined(gateway: Any, store: Any) -> None:
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    ok = gateway.upload_attachment("sup-a", "PO-1", "logo.png", png, 10.0)
+    assert ok["verdict"] == "accepted" and ok["code"] is None
+    assert ok["sha256"] == hashlib.sha256(png).hexdigest() and ok["size"] == len(png)
+    exe = gateway.upload_attachment("sup-a", "PO-1", "setup.exe", b"MZ...", 11.0)
+    assert exe["verdict"] == "quarantined" and exe["code"] == "EXECUTABLE"
+    trav = gateway.upload_attachment("sup-a", "PO-1", "../logo.png", png, 12.0)
+    assert trav["verdict"] == "quarantined" and trav["code"] == "PATH_TRAVERSAL"
+    q = gateway.quarantine_list("PO-1")
+    assert [r["code"] for r in q] == ["EXECUTABLE", "PATH_TRAVERSAL"]
+    assert len(store.list_attachments("PO-1")) == 3
+    events = store.list_audit_events()
+    assert [(e["event"], e["detail"]) for e in events] == [
+        ("ATTACHMENT_ACCEPTED", "logo.png"),
+        ("ATTACHMENT_QUARANTINED", "setup.exe:EXECUTABLE"),
+        ("ATTACHMENT_QUARANTINED", "../logo.png:PATH_TRAVERSAL"),
+    ]
+    assert gateway.audit_summary()["ok"] is True
+
+
+def test_gateway_upload_attachment_denied(gateway: Any, store: Any) -> None:
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+    with pytest.raises(gw_mod.UnknownSupplier):
+        gateway.upload_attachment("ghost", "PO-1", "logo.png", png, 1.0)
+    with pytest.raises(gw_mod.OrderNotFound):
+        gateway.upload_attachment("sup-a", "PO-404", "logo.png", png, 1.0)
+    with pytest.raises(sec.TenantViolation):
+        gateway.upload_attachment("sup-b", "PO-1", "logo.png", png, 1.0)
+    with pytest.raises(sec.CategoryNotAllowed):
+        gateway.upload_attachment("sup-a", "PO-3", "logo.png", png, 1.0)
+    assert store.list_attachments("PO-1") == []
+    assert store.list_audit_events() == []
+
+
+def test_gateway_persistence_across_reopen(db_path: str) -> None:
+    first_store = store_mod.SupplyStore(db_path)
+    first_store.register_supplier("sup-a", "Supplier A", SECRET, ["electronics"])
+    first_store.upsert_order("PO-1", "sup-a", "electronics")
+    first_gw = gw_mod.CallbackGateway(first_store)
+    _gateway_call(first_gw, order_id="PO-1", path="/api/v1/callbacks/PO-1", nonce="cb-1")
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+    first_gw.upload_attachment("sup-a", "PO-1", "logo.png", png, 20.0)
+    first_gw.upload_attachment("sup-a", "PO-1", "bad.exe", b"MZ", 21.0)
+    first_store.close()
+
+    second_store = store_mod.SupplyStore(db_path)
+    second_gw = gw_mod.CallbackGateway(second_store)
+    try:
+        with pytest.raises(sec.ReplayError):
+            _gateway_call(second_gw, order_id="PO-1", path="/api/v1/callbacks/PO-1", nonce="cb-1", now=1100)
+        assert second_gw.audit_summary() == {"ok": True, "rows": 3, "broken_at": None}
+        assert [r["filename"] for r in second_gw.quarantine_list("PO-1")] == ["bad.exe"]
+    finally:
+        second_store.close()
+
+
+def test_gateway_audit_chain_tamper_detected(gateway: Any, db_path: str) -> None:
+    _gateway_call(gateway, nonce="cb-1")
+    raw = sqlite3.connect(db_path)
+    try:
+        raw.execute("UPDATE audit_events SET detail = 'forged' WHERE id = 1")
+        raw.commit()
+    finally:
+        raw.close()
+    assert gateway.audit_summary() == {"ok": False, "rows": 1, "broken_at": 1}
+
+
+def test_gateway_concurrent_callbacks_single_accept(gateway: Any, store: Any) -> None:
+    raw = _cb_body()
+    sig = sec.sign_request(SECRET, "POST", "/api/v1/callbacks/PO-1", raw, 1000, "cb-race")
+    barrier = threading.Barrier(6)
+    outcomes: list[str] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        barrier.wait()
+        try:
+            gateway.handle_callback("sup-a", "POST", "/api/v1/callbacks/PO-1", raw, 1000, "cb-race", sig, 1000)
+            outcome = "ok"
+        except sec.ReplayError:
+            outcome = "replay"
+        with lock:
+            outcomes.append(outcome)
+
+    threads = [threading.Thread(target=worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert outcomes.count("ok") == 1 and outcomes.count("replay") == 5
+    assert store.nonce_count("sup-a") == 1
+    assert gateway.audit_summary() == {"ok": True, "rows": 1, "broken_at": None}
