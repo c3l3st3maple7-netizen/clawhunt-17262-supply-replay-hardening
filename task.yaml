@@ -1,0 +1,26 @@
+id: 17262
+name: "供应链协同接口防重放加固：HMAC 签名、nonce 时间窗、租户隔离与附件隔离区"
+version: "1.0"
+format: harbor
+difficulty: expert
+task_type: "安全加固与合规改造"
+domain: "供应链协同"
+horizon: ultra-long-horizon
+estimated_hours: 18
+timeout_hours: 72
+language: zh-CN
+runtime:
+  python: "3.12"
+  database: sqlite
+  network: none
+  packages: [pytest, ruff, mypy]
+instruction: instruction.md
+milestones: milestones.json
+solution: solution/solve.sh
+tests: tests/test_outputs.py
+entrypoint: scripts/run.sh
+grading:
+  reference_must_pass: true
+  empty_must_fail: true
+  min_kill_rate: 1.0
+tags: [harbor, security-hardening-compliance, supply-chain, ultra-long-horizon, verification]

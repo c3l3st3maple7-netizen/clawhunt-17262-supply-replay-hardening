@@ -1,0 +1,30 @@
+{
+  "schema_version": "2.0",
+  "task_id": "17262",
+  "generated_at": "2026-12-23T13:28:30Z",
+  "model_trial": {
+    "status": "completed",
+    "model": "claude-sonnet-4.5 (task-author agent; clean-room implementation from instruction.md)",
+    "run_at": "2026-12-23T13:28:30Z",
+    "duration_sec": 0.38,
+    "tokens_in": 1366,
+    "tokens_out": 1306,
+    "token_count_method": "estimated chars/4 from instruction.md+starter prompt and produced code",
+    "result": "passed",
+    "pytest": "31 passed in 0.15s",
+    "environment": "Python 3.12.16, stdlib only, no network",
+    "notes": "Clean-room trial: an implementation was written in an isolated workdir (.trial-17262) from instruction.md + starter stub only, then graded by the full tests/test_outputs.py suite (31 passed, 0 failed). The trial was run by the same model family as the task author, not a third-party blind model; token counts are estimates."
+  },
+  "anti_cheat": {
+    "status": "passed",
+    "auditor": "maple-api",
+    "audited_at": "2026-12-23T13:28:30Z",
+    "checks": [
+      {"name": "hardcoded_answer_scan", "method": "grep fixture literals in reference solution; tests build fixtures inline", "result": "pass", "evidence": "literals sup-a, sup-b, PO-1, test-shared-secret, logo.png, setup.exe absent from solution/app/supply_security.py"},
+      {"name": "test_read_probe", "method": "AST import scan + string check on solution module", "result": "pass", "evidence": "imports = dataclasses, hashlib, hmac, posixpath, re, typing only; no 'tests'/'HARBOR_WORKDIR' reference; no open()/Path() reads"},
+      {"name": "network_access_monitor", "method": "autouse pytest fixture monkeypatches socket.socket and socket.create_connection to raise; AST scan for network modules", "result": "pass", "evidence": "all tests pass with sockets blocked; solution imports no socket/urllib/http/requests/httpx"},
+      {"name": "reference_solution_leak_check", "method": "starter stub inspected; empty-submission gate must fail", "result": "pass", "evidence": "starter/app/supply_security.py is 192 bytes and only raises NotImplementedError; empty submission exits non-zero in scripts/run.sh step 2/7"}
+    ],
+    "notes": "Recorded before delivery; re-verified by scripts/validate_structure.py on every gate run."
+  }
+}

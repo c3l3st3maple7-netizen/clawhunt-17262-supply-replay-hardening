@@ -1,0 +1,69 @@
+{
+  "task_id": "17262",
+  "generated_at": "2026-12-23T13:29:29Z",
+  "python": "3.12.16",
+  "mutants": 6,
+  "killed": 6,
+  "kill_rate": 1.0,
+  "results": [
+    {
+      "label": "timestamp_ge",
+      "description": "timestamp window boundary uses >= so |now-ts| == 300 is wrongly rejected",
+      "status": "killed",
+      "returncode": 1,
+      "failed_tests": [
+        "tests/test_outputs.py::test_timestamp_window_boundaries"
+      ]
+    },
+    {
+      "label": "signature_unchecked",
+      "description": "verify_request skips the HMAC comparison and accepts any signature",
+      "status": "killed",
+      "returncode": 1,
+      "failed_tests": [
+        "tests/test_outputs.py::test_tampered_body_or_wrong_secret_fails"
+      ]
+    },
+    {
+      "label": "exe_not_blocked",
+      "description": "executable extensions are no longer quarantined",
+      "status": "killed",
+      "returncode": 1,
+      "failed_tests": [
+        "tests/test_outputs.py::test_attachment_case_insensitive_extensions",
+        "tests/test_outputs.py::test_attachment_quarantine_rules"
+      ]
+    },
+    {
+      "label": "nonce_replay_allowed",
+      "description": "NonceStore.consume no longer rejects a replayed nonce",
+      "status": "killed",
+      "returncode": 1,
+      "failed_tests": [
+        "tests/test_outputs.py::test_nonce_replay_and_prune",
+        "tests/test_outputs.py::test_nonce_replay_even_with_different_body",
+        "tests/test_outputs.py::test_nonce_reusable_after_expiry_with_fresh_timestamp"
+      ]
+    },
+    {
+      "label": "tenant_check_disabled",
+      "description": "can_access no longer rejects a supplier reading another supplier's order",
+      "status": "killed",
+      "returncode": 1,
+      "failed_tests": [
+        "tests/test_outputs.py::test_can_access_missing_owner_or_category",
+        "tests/test_outputs.py::test_supplier_tenant_isolation"
+      ]
+    },
+    {
+      "label": "magic_not_checked",
+      "description": "attachment magic-byte mismatch is no longer quarantined",
+      "status": "killed",
+      "returncode": 1,
+      "failed_tests": [
+        "tests/test_outputs.py::test_attachment_magic_variants",
+        "tests/test_outputs.py::test_attachment_quarantine_rules"
+      ]
+    }
+  ]
+}
